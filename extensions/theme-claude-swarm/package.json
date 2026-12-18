@@ -1,0 +1,21 @@
+{
+	"name": "theme-claude-swarm",
+	"displayName": "Claude Swarm Dark",
+	"description": "Dark terminal theme for Claude Swarm IDE",
+	"version": "1.0.0",
+	"publisher": "claude-swarm",
+	"categories": ["Themes"],
+	"contributes": {
+		"themes": [
+			{
+				"id": "Claude Swarm Dark",
+				"label": "Claude Swarm Dark",
+				"uiTheme": "vs-dark",
+				"path": "./themes/claude-swarm-dark.json"
+			}
+		]
+	},
+	"engines": {
+		"vscode": "*"
+	}
+}
