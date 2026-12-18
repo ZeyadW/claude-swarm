@@ -37,6 +37,14 @@ export interface MacUpdateScriptOptions {
 	readonly stageFile: string;
 }
 
+/**
+ * The Apple Developer Team that signs official builds. The updater installs only a bundle signed by
+ * this team, so even a compromised release channel cannot push an app signed by anyone else.
+ * A fork that publishes its own signed builds must change this to its own Team ID (and point
+ * UPDATE_MANIFEST_URL in claudeSwarmAutoUpdate.ts at its own releases).
+ */
+export const SIGNING_TEAM_ID = '64CV9H8LH6';
+
 /** Single-quote a value for bash: the only safe way to put a URL or a version in a script. */
 function quote(value: string): string {
 	return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -130,6 +138,11 @@ ditto "$APP" "$STAGED"
 xattr -d com.apple.quarantine "$STAGED" >/dev/null 2>&1 || true
 stage verifying
 codesign --verify --deep --strict "$STAGED"
+# Valid is not enough: it must be OUR signature. Any Developer ID passes the check above.
+if ! codesign --verify -R=${quote(`anchor apple generic and certificate leaf[subject.OU] = "${SIGNING_TEAM_ID}"`)} "$STAGED"; then
+  echo "The download is not signed by the expected developer (team ${SIGNING_TEAM_ID})."
+  exit 1
+fi
 VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$STAGED/Contents/Info.plist")"
 if [ "$VERSION" != "$EXPECTED_VERSION" ]; then
   echo "The download says it is $VERSION, not $EXPECTED_VERSION."

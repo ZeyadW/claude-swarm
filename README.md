@@ -202,6 +202,16 @@ open "../VSCode-darwin-arm64/Claude Swarm IDE.app"
 
 A local build isn't signed. If macOS blocks it, run `xattr -dr com.apple.quarantine` on the app. Notes on signing your own builds are in [`swarm/SIGNING.md`](swarm/SIGNING.md).
 
+### Publishing your own fork
+
+Official builds are signed and notarized by the maintainer, and **auto-update only installs builds signed by the maintainer's Apple Developer team**. Out of the box, a build made from this repo updates itself to the official release the first time it checks.
+
+To ship your own fork with its own updates:
+
+1. In `src/vs/workbench/contrib/claudeSwarm/browser/claudeSwarmAutoUpdate.ts`, point `UPDATE_MANIFEST_URL` at **your** releases repo.
+2. In `src/vs/workbench/contrib/claudeSwarm/browser/claudeSwarmUpdateScript.ts`, set `SIGNING_TEAM_ID` to **your** Apple Developer Team ID.
+3. Sign and notarize with your own Developer ID (see [`swarm/SIGNING.md`](swarm/SIGNING.md)). Also change the app name and bundle id in `product.json`, so your fork and the official app can be installed side by side.
+
 ## How it works
 
 Claude Swarm is a **workbench contribution** inside VS Code, not an extension, so it can use the editor area, the integrated terminal and the native window.
