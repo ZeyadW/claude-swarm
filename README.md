@@ -14,9 +14,9 @@ A desktop IDE built on VS Code for developers who run many [Claude Code](https:/
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 ![PRs welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)
 
-![Four named agents working in parallel: tests, a pricing page, API validation and a weather CLI](docs/screenshots/swarm-grid.png)
+![Claude Swarm in action: four named agents take new tasks and work in parallel](docs/screenshots/swarm-demo.gif)
 
-*Four agents on four tasks at once. Three are done or waiting for you, one is still working. You can tell at a glance.*
+*Four agents, four tasks, one screen. Each tile shows whether its agent is working, done or waiting for you.*
 
 </div>
 
@@ -51,6 +51,8 @@ The app updates itself, so you install it once.
 ## Feature tour
 
 ### 🧩 The grid: every agent in one view
+
+![Four named agents working in parallel: tests, a pricing page, API validation and a weather CLI](docs/screenshots/swarm-grid.png)
 
 - Each agent is a real terminal tile running `claude` or `codex`.
 - Choose **1 to 6 columns** (the `cols` selector), **drag tiles** to reorder them, and resize the grid both ways.
@@ -260,7 +262,7 @@ Upstream VS Code files with small Swarm edits: `workbench.common.main.ts`, `work
 | 🐧 | **Linux:** try a build and report what breaks | `npm ci && npm run compile` |
 | 🤖 | **More agents:** Gemini CLI, Aider, OpenCode and others | `claudeSwarmEngines.ts` |
 | 🧪 | **Tests:** for status detection and transcript parsing | `claudeSwarmEngines.ts` |
-| 🎬 | **A demo GIF or video** for this README | `docs/screenshots/` |
+| 🎬 | **A longer demo video** (restore, History, `/rename`) | `docs/screenshots/` |
 
 Found a bug or have an idea? [Open an issue](https://github.com/ZeyadW/claude-swarm/issues).
 
