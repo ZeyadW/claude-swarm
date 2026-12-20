@@ -102,8 +102,13 @@ Click **+ new_agent** (or press `Cmd+L`). Use the ▾ arrow to choose how the ag
 | **Ultracode · skip-perms** | Both of the above |
 | **Codex** | `codex` |
 | **Codex · full access** | `codex --dangerously-bypass-approvals-and-sandbox` |
+| **Rovo CLI** | `rovo run` |
 
-Swarm remembers your last mode, so `Cmd+L` starts the next agent the same way. Each tile's **⚡ button** turns auto-accept on or off for that agent only, mid-conversation, without a restart.
+Swarm remembers your last mode, so `Cmd+L` starts the next agent the same way. On supported engines, the tile's **⚡ button** turns auto-accept on or off for that agent only, mid-conversation, without a restart.
+
+For [Rovo CLI](https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta), [choose Rovo CLI from the menu](docs/screenshots/swarm-rovo-menu.png) after you install the standalone `rovo` command and sign in from a terminal. Rovo uses its own model and permission settings.
+
+Open **History** to read or resume a saved Rovo chat with `rovo run --restore <id>`. Swarm reads the default `~/.rovo/sessions/<id>/session_context.json` snapshots up to 16 MiB. A new tile has no verified session ID, so choose the saved chat in History to link it to a tile. This avoids guessing which conversation belongs to which terminal in a shared folder.
 
 ### 🔍 Focus and side-by-side
 
