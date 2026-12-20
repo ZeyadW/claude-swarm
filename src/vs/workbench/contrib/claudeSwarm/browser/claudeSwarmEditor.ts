@@ -15,6 +15,7 @@ import { IEditorGroup } from '../../../services/editor/common/editorGroupsServic
 import { ClaudeSwarmEditorInput } from './claudeSwarmEditorInput.js';
 import { ITerminalService, ITerminalInstance } from '../../terminal/browser/terminal.js';
 import { TerminalLocation } from '../../../../platform/terminal/common/terminal.js';
+import { isUUID } from '../../../../base/common/uuid.js';
 import { IFileService } from '../../../../platform/files/common/files.js';
 import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
 import { VSBuffer } from '../../../../base/common/buffer.js';
@@ -22,7 +23,7 @@ import { URI } from '../../../../base/common/uri.js';
 import { IPathService } from '../../../services/path/common/pathService.js';
 import { IOpenerService } from '../../../../platform/opener/common/opener.js';
 import { attachWrappedPathLinks, resolveLink, WrappedLinkContext } from './claudeSwarmWrappedLinks.js';
-import { AgentEngine, AgentLaunch, STORED_ENGINES, sessionStore, parseMelo7ySession, readMelo7yMessages, isMelo7y, melo7yArgs, melo7yRecapDoc, melo7yHandoffSeed, claudeArgs as claudeLaunchArgs, codexArgs, codexSessionTitle, engineLabel, handoffPrompt, MenuItem, modelLabel, modelsFor, parseCodexSessionMeta, readMessages, showContextMenu } from './claudeSwarmEngines.js';
+import { AgentEngine, AgentLaunch, STORED_ENGINES, sessionStore, parseMelo7ySession, readMelo7yMessages, isMelo7y, melo7yArgs, melo7yRecapDoc, melo7yHandoffSeed, claudeArgs as claudeLaunchArgs, codexArgs, rovoArgs, parseRovoSession, codexSessionTitle, engineLabel, handoffPrompt, MenuItem, modelLabel, modelsFor, parseCodexSessionMeta, readMessages, showContextMenu } from './claudeSwarmEngines.js';
 import { INativeHostService } from '../../../../platform/native/common/native.js';
 import { NotchBridgeSet, NotchChatMessage, NotchCommand, NotchPayload, NotchSession } from './notchBridge.js';
 import { env } from '../../../../base/common/process.js';
@@ -523,7 +524,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 	// `offset` is how far forward we have read (live appends resume from here); `headStart` is the
 	// earliest byte boundary we have shown (older batches read backward from here).
 	private static readonly CHAT_CHUNK_BYTES = 1024 * 1024;
-	private chatReader: { el: HTMLElement; timer: ReturnType<typeof setInterval>; offset: number; headStart: number; reachedStart: boolean; loadingOlder: boolean; messages: { role: string; text: string }[] } | undefined;
+	private chatReader: { el: HTMLElement; timer: ReturnType<typeof setInterval>; etag?: string; offset: number; headStart: number; reachedStart: boolean; loadingOlder: boolean; messages: { role: string; text: string }[] } | undefined;
 	private readonly renameChecks = new WeakMap<LiveTerminal, number>();
 	// Each agent card's ★ header button, so a star toggled anywhere (header or Sessions) repaints them all
 	private readonly favoriteButtons = new Map<HTMLElement, HTMLElement>();
@@ -1321,7 +1322,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 	/** Restart an agent with/without --dangerously-skip-permissions, resuming its
 	 * session — the same effect as the auto-accept toggle, driven from the notch. */
 	private async setSkipPermissions(lt: LiveTerminal, enabled: boolean): Promise<void> {
-		if (lt.autoAccept === enabled) {
+		if (lt.engine === 'rovo' || lt.autoAccept === enabled) {
 			return;
 		}
 		// Melo7y takes it live — no relaunch, so the conversation (including a hand-off chat with no
@@ -1794,7 +1795,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 				if (dropped.length !== closedCount) { return; }
 				let i = 0;
 				const next = this.liveTerminals.map(t => (this.tiled.includes(t) ? t : dropped[i++]));
-				this.liveTerminals = next;
+				this.liveTerminals.splice(0, this.liveTerminals.length, ...next);
 				if (this.grid) {
 					for (const t of next) { this.grid.appendChild(t.card); }
 				}
@@ -2038,8 +2039,8 @@ export class ClaudeSwarmEditor extends EditorPane {
 			this.toggleRestorePanel();
 			for (const it of items) {
 				if (!it.sessionId || this.liveTerminals.some(t => t.sessionId === it.sessionId)) { continue; }
-				let cwd: string | undefined = it.engine === 'codex' ? it.cwd : undefined;
-				if (it.engine !== 'codex') {
+				let cwd = it.cwd;
+				if (!it.engine || it.engine === 'claude') {
 					try { cwd = await this.findSessionCwd(it.sessionId); } catch { /* default workDir */ }
 				}
 				const name = it.name && !/^agent_\d+$/.test(it.name) ? it.name : undefined;
@@ -2249,15 +2250,16 @@ export class ClaudeSwarmEditor extends EditorPane {
 			paintTabs();
 		}, 2000);
 
-		Promise.all([this.loadClaudeSessions(), this.loadCodexSessions(), this.loadMelo7ySessions()])
-			.then(async ([sessions, codexSessions, melo7ySessions]) => {
+		Promise.all([this.loadClaudeSessions(), this.loadCodexSessions(), this.loadMelo7ySessions(), this.loadRovoSessions()])
+			.then(async ([sessions, codexSessions, melo7ySessions, rovoSessions]) => {
 				await this.loadSessionTitles();
 				this.applySessionTitles(sessions);
 				const synced = await this.syncFavorites(sessions);
 				this.applySessionTitles(synced); // favourites restored from backup
 				this.applySessionTitles(codexSessions);
 				this.applySessionTitles(melo7ySessions);
-				return [...synced, ...codexSessions, ...melo7ySessions].sort((a, b) => b.timestamp - a.timestamp);
+				this.applySessionTitles(rovoSessions);
+				return [...synced, ...codexSessions, ...melo7ySessions, ...rovoSessions].sort((a, b) => b.timestamp - a.timestamp);
 			})
 			.then(sessions => {
 				if (!this.historyContainer || !this.historyMode) { return; }
@@ -2355,7 +2357,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 
 	/** Cached last user prompt of a live Claude agent; kicks off a transcript re-read when stale. */
 	private livePrompt(lt: LiveTerminal): string {
-		if (!lt.sessionId || lt.engine === 'codex') { return ''; }
+		if (!lt.sessionId || lt.engine === 'codex' || lt.engine === 'rovo') { return ''; }
 		const hit = this.livePromptCache.get(lt.sessionId);
 		if (!hit || Date.now() - hit.at > 15000) {
 			this.livePromptCache.set(lt.sessionId, { text: hit?.text ?? '', at: Date.now() });
@@ -2892,7 +2894,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 
 	/** Show an agent's latest /rename name (from its transcript) as its header label. */
 	private async syncAgentNameFromTranscript(lt: LiveTerminal): Promise<void> {
-		if (lt.engine === 'codex' || lt.isShell || !lt.sessionId || !this.liveTerminals.includes(lt)) { return; }
+		if (lt.engine === 'codex' || lt.engine === 'rovo' || lt.isShell || !lt.sessionId || !this.liveTerminals.includes(lt)) { return; }
 		const title = await this.sessionCustomTitle(lt.sessionId);
 		if (!title || lt.nameEl.textContent === title) { return; }
 		lt.nameEl.textContent = title;
@@ -3245,8 +3247,8 @@ export class ClaudeSwarmEditor extends EditorPane {
 					input.select();
 				};
 				titleEl.addEventListener('dblclick', (e) => { e.stopPropagation(); beginRename(); });
-				if (session.engine === 'codex') {
-					cnt.appendChild(mkSpan('cx', `font-size:8.5px;color:${C.blue};background:${T.badgeBg};padding:1px 4px;border-radius:3px;font-family:${C.font};flex-shrink:0`));
+				if (session.engine === 'codex' || session.engine === 'rovo') {
+					cnt.appendChild(mkSpan(session.engine === 'rovo' ? 'rovo' : 'cx', `font-size:8.5px;color:${C.blue};background:${T.badgeBg};padding:1px 4px;border-radius:3px;font-family:${C.font};flex-shrink:0`));
 				}
 				const dups = isDup ? 0 : (dupCount.get(session.firstMessage) ?? 0);
 				if (dups > 1) {
@@ -3305,7 +3307,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 						// Melo7y lists a chat from its sessions/<id>.json, not the transcript, so both must go
 						// or the chat comes straight back on the next refresh.
 						const targets = [session.resource];
-						if (isMelo7y(session.engine) && session.sessionId) {
+						if (session.engine === 'melo7y' && session.sessionId) {
 							targets.push(this.melo7ySessionFileUri(session.engine, session.sessionId));
 						}
 						let lastErr: unknown;
@@ -3331,8 +3333,11 @@ export class ClaudeSwarmEditor extends EditorPane {
 				card.appendChild(cnt);
 				card.appendChild(timeEl);
 				card.appendChild(ren);
-				card.appendChild(star);
-				card.appendChild(del);
+				// A Rovo snapshot belongs to a multi-file session. Do not back it up or delete it alone.
+				if (session.engine !== 'rovo') {
+					card.appendChild(star);
+					card.appendChild(del);
+				}
 				if (isDup) {
 					card.setAttribute('data-dup', session.firstMessage);
 					card.style.display = 'none';
@@ -3350,7 +3355,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 				// native drags. A press that moves under 5px is still a click.
 				let suppressClick = false;
 				card.addEventListener('mousedown', (downEv) => {
-					if (downEv.button !== 0 || renaming || (downEv.target as HTMLElement).closest('.codicon, input')) { return; }
+					if (session.engine === 'rovo' || downEv.button !== 0 || renaming || (downEv.target as HTMLElement).closest('.codicon, input')) { return; }
 					const win = getActiveWindow();
 					const onFavTab = this.historyTab === 'favorites';
 					let dragging = false;
@@ -3457,10 +3462,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 					if (session.missing || renaming || suppressClick) { return; }
 					this.toggleHistory();
 					const engine: AgentEngine = session.engine ?? 'claude';
-					// Codex and Melo7y record a real working directory on the session itself. Only Claude
-					// encodes it into the project folder name, and only that needs decoding — decoding
-					// 'melo7y' gave "/melo7y", and the terminal refused to start in a folder that is not there.
-					const cwd = engine === 'codex' || isMelo7y(engine) ? session.cwd : await this.resolveProjectPath(session.origPath);
+					const cwd = engine === 'claude' ? await this.resolveProjectPath(session.origPath) : session.cwd;
 					this.addAgent(undefined, undefined, undefined, undefined, undefined, undefined, ['--resume', session.sessionId], cwd, undefined, { engine });
 				});
 
@@ -3853,6 +3855,12 @@ export class ClaudeSwarmEditor extends EditorPane {
 			return;
 		}
 		const engine: AgentEngine = launch?.engine ?? 'claude';
+		const rovo = engine === 'rovo' ? rovoArgs(extraArgs ?? []) : undefined;
+		if (engine === 'rovo') {
+			if (!rovo) { return; }
+			savedAutoAccept = false;
+			savedEffort = '';
+		}
 
 		// A resumed session keeps the name it was given with /rename, even when the grid lost it
 		// (restart, a lost layout, reopening from Sessions). Without this the agent came back as
@@ -3914,11 +3922,11 @@ export class ClaudeSwarmEditor extends EditorPane {
 		closeBtn.addEventListener('mouseleave', () => { closeBtn.style.color = C.textMuted; });
 
 		// Which engine and model this card runs, when it isn't plain Claude on its default model
-		const tagText = engine === 'codex'
+		const tagText = engine === 'rovo' ? 'rovo' : engine === 'codex'
 			? ['codex', modelLabel(engine, launch?.model)].filter(Boolean).join(' · ')
 			: (modelLabel(engine, launch?.model) ?? '');
 		const engineTag = mkSpan(tagText, `font-size:9px;font-weight:500;color:${engine === 'codex' ? C.blue : C.textTertiary};background:${C.bgActive};padding:1px 6px;border-radius:2px;white-space:nowrap;flex-shrink:0;display:${tagText ? '' : 'none'}`);
-		engineTag.title = 'Right-click the header to switch model';
+		engineTag.title = engine === 'rovo' ? 'Rovo CLI' : 'Right-click the header to switch model';
 		const headerLeft = mkDiv('display:flex;align-items:center;gap:6px;min-width:0;flex:1', dot, nameEl, engineTag, statusTag, badge);
 		const tileBtn = mkSpan('\u25EB', `font-size:14px;color:${C.textMuted};cursor:pointer;padding:4px;transition:color 0.15s`);
 		tileBtn.title = 'Side by side — maximize, then add more agents from the bar (or double-click the header)';
@@ -3952,9 +3960,14 @@ export class ClaudeSwarmEditor extends EditorPane {
 		const favBtn = mkSpan('', `font-size:14px;color:${C.textMuted};cursor:pointer;padding:4px;transition:color 0.15s`);
 		favBtn.className = 'codicon codicon-star-empty';
 		favBtn.title = 'Add this chat to favourites';
-		this.favoriteButtons.set(card, favBtn);
+		const controls = [];
+		if (engine !== 'rovo' || resumeIdx >= 0) { controls.push(readBtn); }
+		if (engine !== 'rovo') {
+			this.favoriteButtons.set(card, favBtn);
+			controls.push(favBtn, autoAcceptBtn);
+		}
 
-		const headerRight = mkDiv('display:flex;align-items:center;gap:2px', bell, readBtn, favBtn, autoAcceptBtn, tileBtn, closeBtn);
+		const headerRight = mkDiv('display:flex;align-items:center;gap:2px', bell, ...controls, tileBtn, closeBtn);
 		const header = mkDiv(`display:flex;align-items:center;justify-content:space-between;padding:0 10px;height:36px;border-bottom:1px solid ${C.borderSecondary};flex-shrink:0;cursor:grab;user-select:none`,
 			headerLeft, headerRight,
 		);
@@ -4060,11 +4073,11 @@ export class ClaudeSwarmEditor extends EditorPane {
 		// one with permissions skipped, but turning it on for an agent you are watching is a
 		// deliberate choice and stays available.
 		const melo = isMelo7y(engine) ? melo7yArgs(engine, extraArgs || [], !!savedAutoAccept) : undefined;
-		const cliArgs = melo
+		const cliArgs = rovo ?? (melo
 			? melo.args
 			: engine === 'codex'
 				? codexArgs(extraArgs || [], !!savedAutoAccept, launch?.model, launch?.prompt)
-				: claudeLaunchArgs(extraArgs || [], !!savedAutoAccept, launch?.model, launch?.prompt);
+				: claudeLaunchArgs(extraArgs || [], !!savedAutoAccept, launch?.model, launch?.prompt));
 		// WHY launch via `/usr/bin/env` instead of `claude` directly:
 		// The CLI writes the session .name (~/.claude/sessions/<pid>.json, what the
 		// terminal title pill renders) from the CLAUDE_CODE_SESSION_NAME env var.
@@ -4080,8 +4093,8 @@ export class ClaudeSwarmEditor extends EditorPane {
 			// The wrapper exports its own CLAUDE_CONFIG_DIR and model; inheriting Swarm's session
 			// name would only confuse a config dir that is deliberately not the user's.
 			? ['-u', 'NO_COLOR', '-u', 'CLAUDE_CODE_CHILD_SESSION', '-u', 'CLAUDE_CONFIG_DIR', ...melo.env, melo.executable]
-			: engine === 'codex'
-			? ['-u', 'NO_COLOR', '-u', 'CLAUDE_CODE_CHILD_SESSION', 'codex']
+			: engine === 'codex' || engine === 'rovo'
+			? ['-u', 'NO_COLOR', '-u', 'CLAUDE_CODE_CHILD_SESSION', engine]
 			: [
 				'-u', 'NO_COLOR',
 				'-u', 'CLAUDE_CODE_CHILD_SESSION',
@@ -4100,7 +4113,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 				// processes writing one transcript and kicking each other off Remote Control (code 4090).
 				isTransient: true,
 				// Belt-and-suspenders (env args above are authoritative).
-				env: {
+				env: engine === 'rovo' ? undefined : {
 					CLAUDE_CODE_FORCE_SESSION_PERSISTENCE: '1',
 					CLAUDE_CODE_CHILD_SESSION: null,
 					CLAUDE_CODE_SESSION_NAME: name,
@@ -4134,8 +4147,8 @@ export class ClaudeSwarmEditor extends EditorPane {
 			}
 		};
 		const trustPoll = setInterval(() => {
-			if (engine === 'codex') {
-				clearInterval(trustPoll); // Claude Code's trust prompt and /effort don't exist in Codex
+			if (engine === 'codex' || engine === 'rovo') {
+				clearInterval(trustPoll); // Never send Claude's trust or effort keystrokes to these CLIs
 				return;
 			}
 			try {
@@ -4238,11 +4251,11 @@ export class ClaudeSwarmEditor extends EditorPane {
 		this.liveTerminals.push(lt);
 		this.onAgentAddedForTile(lt);
 
-		// Detect session ID from newly created .jsonl files
+		// Rovo has no reliable session-to-terminal mapping. Only link explicit restores.
 		if (!extraArgs || !extraArgs.includes('--resume')) {
 			if (engine === 'codex') {
 				this.detectCodexSessionId(lt);
-			} else {
+			} else if (engine !== 'rovo') {
 				this.detectSessionId(lt);
 				// And sweep for anything already running that never got linked.
 				void this.relinkOrphanAgents();
@@ -4940,6 +4953,9 @@ export class ClaudeSwarmEditor extends EditorPane {
 	/** The transcript file of a chat, whichever engine wrote it. */
 	private async transcriptFor(engine: AgentEngine, sessionId: string, known?: URI): Promise<URI | undefined> {
 		if (known) { return known; }
+		if (engine === 'rovo') {
+			return isUUID(sessionId) ? URI.joinPath(this.rovoSessionsDir(), sessionId, 'session_context.json') : undefined;
+		}
 		return engine === 'codex' ? this.findCodexSessionFile(sessionId) : this.findSessionFile(sessionId);
 	}
 
@@ -4960,7 +4976,22 @@ export class ClaudeSwarmEditor extends EditorPane {
 		try {
 			const resource = await this.transcriptFor(source.engine, source.sessionId, source.resource);
 			if (!resource) { return; }
-			const size = (await this.fileService.resolve(resource, { resolveMetadata: true })).size || 0;
+			const stat = await this.fileService.resolve(resource, { resolveMetadata: true });
+			if (source.engine === 'rovo') {
+				// A snapshot can change without growing. Replace the view only after a successful read.
+				if (stat.isSymbolicLink || stat.etag === reader.etag) { return; }
+				const raw = (await this.fileService.readFile(resource, { limits: { size: ClaudeSwarmEditor.ROVO_SNAPSHOT_LIMIT } })).value.toString();
+				const messages = readMessages('rovo', raw, { sessionId: source.sessionId });
+				if (!messages.length || this.chatReader !== reader) { return; }
+				const follow = !reader.etag || list.scrollHeight - list.scrollTop - list.clientHeight < 60;
+				reader.messages = messages;
+				reader.reachedStart = true;
+				reader.etag = stat.etag;
+				list.replaceChildren(...messages.map(message => this.renderChatMessage(message, source.name)));
+				if (follow) { list.scrollTop = list.scrollHeight; }
+				return;
+			}
+			const size = stat.size || 0;
 			if (size === reader.offset) { return; } // nothing new
 			if (size < reader.offset) { // rewritten from the start
 				reader.offset = 0; reader.headStart = 0; reader.reachedStart = false; reader.messages = [];
@@ -5110,8 +5141,19 @@ export class ClaudeSwarmEditor extends EditorPane {
 				run: () => { if (this.fullView === lt) { this.exitFullView(); } else { this.enterFullView(lt); } },
 			},
 			{ separator: true },
-			{ label: 'Read chat', hint: 'Arabic reads properly', run: async () => { const sessionId = (await this.liveSessionId(lt)) || lt.sessionId; this.openChatReader({ engine: lt.engine, sessionId, name: lt.nameEl.textContent || 'Agent' }); } },
-			{ label: 'Rename…', run: () => this.startRename(lt) },
+		];
+		if (lt.engine !== 'rovo' || lt.sessionId) {
+			items.push({ label: 'Read chat', hint: 'Arabic reads properly', run: async () => {
+				const sessionId = (await this.liveSessionId(lt)) || lt.sessionId;
+				this.openChatReader({ engine: lt.engine, sessionId, name: lt.nameEl.textContent || 'Agent' });
+			} });
+		}
+		items.push({ label: 'Rename…', run: () => this.startRename(lt) });
+		if (lt.engine === 'rovo') {
+			showContextMenu(getActiveWindow().document, x, y, items, this.menuPalette());
+			return;
+		}
+		items.push(
 			...(lt.engine === 'codex' ? this.reportToClaudeItems(lt) : []),
 			{ separator: true },
 			...this.modelMenuItems(lt.engine, lt.model, (engine, model) => {
@@ -5128,7 +5170,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 				checked: this.remoteReconnectEnabled(),
 				run: () => this.setRemoteReconnectEnabled(!this.remoteReconnectEnabled()),
 			},
-		];
+		);
 		showContextMenu(getActiveWindow().document, x, y, items, this.menuPalette());
 	}
 
@@ -5266,10 +5308,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 		const engine: AgentEngine = session.engine ?? 'claude';
 		const open = async (launch: AgentLaunch) => {
 			if (this.historyMode) { this.toggleHistory(); }
-			// Codex and Melo7y record a real working directory on the session itself. Only Claude
-					// encodes it into the project folder name, and only that needs decoding — decoding
-					// 'melo7y' gave "/melo7y", and the terminal refused to start in a folder that is not there.
-					const cwd = engine === 'codex' || isMelo7y(engine) ? session.cwd : await this.resolveProjectPath(session.origPath);
+			const cwd = engine === 'claude' ? await this.resolveProjectPath(session.origPath) : session.cwd;
 			this.addAgent(undefined, undefined, undefined, undefined, undefined, undefined, ['--resume', session.sessionId], cwd, undefined, launch);
 		};
 		const items: MenuItem[] = [];
@@ -5288,7 +5327,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 				run: async () => { await this.toggleFavorite(session); this.refreshHistoryTabs?.(); this.repaintFavoriteButtons(); refresh(); },
 			});
 		}
-		if (!session.missing) {
+		if (!session.missing && engine !== 'rovo') {
 			items.push({ separator: true });
 			items.push(...this.modelMenuItems(engine, undefined, (target, model) => {
 				if (target === engine) {
@@ -5296,16 +5335,43 @@ export class ClaudeSwarmEditor extends EditorPane {
 				} else {
 					if (this.historyMode) { this.toggleHistory(); }
 					void (async () => {
-						// Codex and Melo7y record a real working directory on the session itself. Only Claude
-					// encodes it into the project folder name, and only that needs decoding — decoding
-					// 'melo7y' gave "/melo7y", and the terminal refused to start in a folder that is not there.
-					const cwd = engine === 'codex' || isMelo7y(engine) ? session.cwd : await this.resolveProjectPath(session.origPath);
+						const cwd = engine === 'claude' ? await this.resolveProjectPath(session.origPath) : session.cwd;
 						await this.continueChatIn(engine, session.resource, cwd, session.firstMessage, target, model, this.readLaunchMode().autoAccept);
 					})();
 				}
 			}));
 		}
 		showContextMenu(getActiveWindow().document, x, y, items, this.menuPalette());
+	}
+
+	private static readonly ROVO_SNAPSHOT_LIMIT = 16 * 1024 * 1024;
+
+	private rovoSessionsDir(): URI {
+		return URI.joinPath(this.pathService.userHome({ preferLocal: true }), '.rovo', 'sessions');
+	}
+
+	/** Read one snapshot at a time. A missing store or a partial write must not hide other engines. */
+	private async loadRovoSessions(): Promise<SessionInfo[]> {
+		const sessions: SessionInfo[] = [];
+		const root = await this.fileService.resolve(this.rovoSessionsDir()).catch(() => undefined);
+		for (const dir of root?.children ?? []) {
+			if (!dir.isDirectory || dir.isSymbolicLink || !isUUID(dir.name)) { continue; }
+			try {
+				const resource = URI.joinPath(dir.resource, 'session_context.json');
+				const stat = await this.fileService.resolve(resource, { resolveMetadata: true });
+				if (!stat.isFile || stat.isSymbolicLink || stat.size > ClaudeSwarmEditor.ROVO_SNAPSHOT_LIMIT) { continue; }
+				const text = (await this.fileService.readFile(resource, { limits: { size: ClaudeSwarmEditor.ROVO_SNAPSHOT_LIMIT } })).value.toString();
+				const session = parseRovoSession(text, dir.name);
+				const first = session?.messages.find(message => message.role === 'user');
+				if (!session || !first) { continue; }
+				sessions.push({
+					id: session.id, sessionId: session.id, engine: 'rovo', origPath: 'rovo', resource,
+					cwd: session.cwd, project: session.cwd.split('/').filter(Boolean).pop() || session.cwd,
+					firstMessage: first.text.replace(/\s+/g, ' ').slice(0, 80), timestamp: stat.mtime,
+				});
+			} catch { /* Session missing or being rewritten. */ }
+		}
+		return sessions;
 	}
 
 	private codexSessionsDir(): URI {
@@ -5470,7 +5536,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 			});
 			if (this.closedAgents.length > 25) { this.closedAgents.shift(); }
 		}
-		if (lt.sessionId && lt.engine !== 'codex') { void this.reclaimFavoriteBackup(lt.sessionId); }
+		if (lt.sessionId && lt.engine !== 'codex' && lt.engine !== 'rovo') { void this.reclaimFavoriteBackup(lt.sessionId); }
 
 		try { lt.dataListener?.dispose(); } catch { /* ignore */ }
 		if (lt.remoteReconnect) { lt.remoteReconnect.done = true; if (lt.remoteReconnect.timer) { clearTimeout(lt.remoteReconnect.timer); } }
@@ -5707,6 +5773,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 			const raw = getActiveWindow().localStorage.getItem(LAUNCH_MODE_KEY);
 			if (raw) {
 				const m = JSON.parse(raw);
+				if (m.engine === 'rovo') { return { engine: 'rovo', effort: '', autoAccept: false }; }
 				const engines: AgentEngine[] = ['codex'];
 				return {
 					effort: m.effort === 'ultracode' ? 'ultracode' : '',
@@ -5730,7 +5797,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 	}
 
 	private launchModeLabel(effort: string, autoAccept: boolean, engine: AgentEngine = 'claude'): string {
-		if (isMelo7y(engine)) { return 'melo7y'; }
+		if (isMelo7y(engine) || engine === 'rovo') { return engine; }
 		const base = engine === 'codex' ? 'codex' : effort === 'ultracode' ? 'ultracode' : 'new_agent';
 		return autoAccept ? base + ' ⚡' : base;
 	}
@@ -5738,10 +5805,10 @@ export class ClaudeSwarmEditor extends EditorPane {
 	// Launch a new agent in a specific mode, remembering it as the default
 	private launchAgentMode(effort: string, autoAccept: boolean, engine: AgentEngine = 'claude'): void {
 		this.rememberLaunchMode(effort, autoAccept, engine);
-		this.addAgent(undefined, undefined, undefined, undefined, undefined, autoAccept, undefined, undefined, engine === 'codex' || isMelo7y(engine) ? '' : effort, { engine });
+		this.addAgent(undefined, undefined, undefined, undefined, undefined, autoAccept, undefined, undefined, engine === 'claude' ? effort : '', { engine });
 	}
 
-	// 4-option launch menu anchored to the new-agent button
+	// Launch menu anchored to the new-agent button
 	private showLaunchMenu(anchor: HTMLElement): void {
 		const win = getActiveWindow();
 		const existing = win.document.getElementById('claude-swarm-launch-menu');
@@ -5758,6 +5825,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 			{ effort: 'ultracode', autoAccept: true, engine: 'claude', label: 'Ultracode · skip-perms', hint: '/effort ultracode + skip-perms' },
 			{ effort: '', autoAccept: false, engine: 'codex', label: 'Codex', hint: 'codex' },
 			{ effort: '', autoAccept: true, engine: 'codex', label: 'Codex · full access', hint: '--dangerously-bypass-approvals-and-sandbox' },
+			{ effort: '', autoAccept: false, engine: 'rovo', label: engineLabel('rovo'), hint: 'rovo run' },
 		];
 
 		for (const m of modes) {
@@ -6149,13 +6217,13 @@ export class ClaudeSwarmEditor extends EditorPane {
 						if (saved.sessionId) {
 							resumeArgs = ['--resume', saved.sessionId];
 							// Find the correct cwd for this session
-							if (savedEngine === 'codex' || isMelo7y(savedEngine)) {
+							if (savedEngine !== 'claude') {
 								resumeCwd = saved.cwd;
 							} else {
 								try { resumeCwd = await this.findSessionCwd(saved.sessionId); } catch { /* use default workDir */ }
 							}
 						}
-						lt = await this.addAgent(nameToRestore, saved.width, saved.height, saved.group, saved.notifyEnabled, saved.autoAccept, resumeArgs, resumeCwd || (savedEngine === 'codex' || isMelo7y(savedEngine) ? saved.cwd : undefined), saved.effort, { engine: savedEngine, model: saved.model });
+						lt = await this.addAgent(nameToRestore, saved.width, saved.height, saved.group, saved.notifyEnabled, saved.autoAccept, resumeArgs, resumeCwd || (savedEngine !== 'claude' ? saved.cwd : undefined), saved.effort, { engine: savedEngine, model: saved.model });
 					}
 					// Restore persisted output buffer and timeline
 					if (lt) {
@@ -6239,7 +6307,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 		// conversation it is no longer having.
 		let changed = false;
 		for (const lt of this.liveTerminals) {
-			if (lt.isShell || lt.engine === 'codex') { continue; }
+			if (lt.isShell || lt.engine === 'codex' || lt.engine === 'rovo') { continue; }
 			const sid = await this.sessionIdFromPid(lt);
 			if (sid && sid !== lt.sessionId) {
 				console.log('[ClaudeSwarm] Linked agent by pid', lt.instance.processId, 'to session', sid, lt.sessionId ? `(was ${lt.sessionId})` : '');
@@ -6250,7 +6318,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 		if (changed) { this.saveLayout(); this.notchBridge.markDirty(); }
 
 		// Then the old guess, for a Claude Code too old to write its pid file.
-		const orphans = this.liveTerminals.filter(t => !t.isShell && t.engine !== 'codex' && !t.sessionId);
+		const orphans = this.liveTerminals.filter(t => !t.isShell && t.engine !== 'codex' && t.engine !== 'rovo' && !t.sessionId);
 		if (!orphans.length) { return; }
 		const claimed = new Set(this.liveTerminals.filter(t => t.sessionId).map(t => t.sessionId));
 
@@ -6319,7 +6387,7 @@ export class ClaudeSwarmEditor extends EditorPane {
 	 * file.
 	 */
 	private async liveSessionId(lt: LiveTerminal): Promise<string | undefined> {
-		if (lt.isShell || lt.engine === 'codex' || isMelo7y(lt.engine)) { return lt.sessionId; }
+		if (lt.isShell || lt.engine !== 'claude') { return lt.sessionId; }
 		const sid = await this.sessionIdFromPid(lt);
 		if (sid && sid !== lt.sessionId) {
 			console.log('[ClaudeSwarm] Session rolled on', lt.instance.processId, 'from', lt.sessionId, 'to', sid);

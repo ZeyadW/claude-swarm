@@ -3,15 +3,17 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
+import { isUUID } from '../../../../base/common/uuid.js';
+
 /**
- * The two agent engines Swarm can run — Claude Code and Codex — and everything that differs
+ * The agent engines Swarm can run and everything that differs
  * between them: how each is launched and resumed, which models it offers, how its sessions are
  * stored on disk, and how a conversation from one is handed to the other.
  *
  * Kept free of workbench services so it can be read (and changed) on its own.
  */
 
-export type AgentEngine = 'claude' | 'codex' | 'melo7y';
+export type AgentEngine = 'claude' | 'codex' | 'melo7y' | 'rovo';
 
 /**
  * Melo7y runs a local model on the host and asks before every command. It keeps its own state,
@@ -50,8 +52,9 @@ export function sessionStore(engine: AgentEngine | undefined): SessionStore | un
 	switch (engine) {
 		case 'melo7y':
 			return { format: 'melo7y', base: ['.local', 'share', 'melo7y', 'agent'] };
+		case 'rovo':
 		case 'codex':
-			return undefined; // Codex owns its rollout files; Swarm reads those separately
+			return undefined; // Rovo snapshots and Codex rollouts are read separately
 		default:
 			return { format: 'claude-projects', base: ['.claude', 'projects'] };
 	}
@@ -142,14 +145,15 @@ export const CODEX_MODELS: readonly ModelOption[] = [
 export function engineLabel(engine: AgentEngine): string {
 	switch (engine) {
 		case 'codex': return 'Codex';
+		case 'rovo': return 'Rovo CLI';
 		case 'melo7y': return 'Melo7y';
 		default: return 'Claude';
 	}
 }
 
 export function modelsFor(engine: AgentEngine): readonly ModelOption[] {
-	// One local model, chosen by the wrapper. Offering a picker would imply a choice there isn't.
-	if (isMelo7y(engine)) { return []; }
+	// Let Rovo use its configured model. Its available models are listed in-session with /models.
+	if (engine === 'rovo' || isMelo7y(engine)) { return []; }
 	return engine === 'codex' ? CODEX_MODELS : CLAUDE_MODELS;
 }
 
@@ -203,6 +207,17 @@ export function codexArgs(claudeStyleArgs: readonly string[], autoAccept: boolea
 		return ['resume', ...options, resumeId, ...(prompt ? [prompt] : [])];
 	}
 	return [...options, ...(prompt ? [prompt] : [])];
+}
+
+/**
+ * Launch the interactive CLI with its own permissions. A bare --restore would reopen the
+ * most recent conversation, which could belong to a different tile.
+ */
+export function rovoArgs(claudeStyleArgs: readonly string[]): string[] | undefined {
+	const index = claudeStyleArgs.indexOf('--resume');
+	if (index === -1) { return ['run']; }
+	const id = claudeStyleArgs[index + 1];
+	return id && isUUID(id) ? ['run', '--restore', id] : undefined;
 }
 
 /** Claude Code command-line arguments with a model and a first message added. */
@@ -298,8 +313,37 @@ function formatInteractiveAnswer(content: any): string {
 	return s.replace(/^Your questions have been answered:\s*/, '').replace(/\s*You can now continue.*$/, '').trim();
 }
 
+/**
+ * A Rovo session is one JSON snapshot, rewritten on each turn. Injected context has the same
+ * user-prompt part kind as typed messages. Only show prompts also recorded as user input.
+ */
+export function parseRovoSession(text: string, expectedId?: string): { id: string; cwd: string; messages: ChatMessage[] } | undefined {
+	let session;
+	try { session = JSON.parse(text); } catch { return undefined; }
+	if (typeof session?.id !== 'string' || !isUUID(session.id) || (expectedId && expectedId !== session.id)
+		|| session.is_subagent || typeof session.workspace_path !== 'string' || !session.workspace_path.startsWith('/')
+		|| !Array.isArray(session.prompts) || !Array.isArray(session.message_history)) {
+		return undefined;
+	}
+	const prompts = new Set(session.prompts);
+	const messages: ChatMessage[] = [];
+	for (const entry of session.message_history) {
+		if (!Array.isArray(entry?.parts)) { continue; }
+		for (const part of entry.parts) {
+			if (typeof part?.content !== 'string' || !part.content.trim()) { continue; }
+			if (entry.kind === 'request' && part.part_kind === 'user-prompt' && prompts.has(part.content)) {
+				messages.push({ role: 'user', text: part.content.trim() });
+			} else if (entry.kind === 'response' && part.part_kind === 'text') {
+				messages.push({ role: 'assistant', text: part.content.trim() });
+			}
+		}
+	}
+	return { id: session.id, cwd: session.workspace_path, messages };
+}
+
 /** The user and assistant messages in a slice of a transcript, oldest first; with `interactive`, also the AskUserQuestion prompts and their answers. */
-export function readMessages(engine: AgentEngine, transcript: string, opts?: { interactive?: boolean }): ChatMessage[] {
+export function readMessages(engine: AgentEngine, transcript: string, opts?: { interactive?: boolean; sessionId?: string }): ChatMessage[] {
+	if (engine === 'rovo') { return parseRovoSession(transcript, opts?.sessionId)?.messages ?? []; }
 	const out: ChatMessage[] = [];
 	const interactive = opts?.interactive === true;
 	const push = (role: 'user' | 'assistant', raw: string): void => {
